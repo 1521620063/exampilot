@@ -1,13 +1,15 @@
-// 自定义请求覆盖（与扩展共享）：HTTPS 校验、用户 Headers/Body JSON 与默认请求的深度合并。
+// 自定义请求覆盖（与扩展共享）：接口地址校验、用户 Headers/Body JSON 与默认请求的深度合并。
 import { cloneJson, isPlainObject } from './template-engine.mjs';
 
-// 接口地址必须是合法的 HTTPS URL
-export function validateHttpsUrl(rawUrl) {
+export function validateApiUrl(rawUrl) {
   var url;
-  try { url = new URL(rawUrl); }
-  catch (_) { throw new Error('接口地址无效，请填写完整的 HTTPS URL'); }
-  if (url.protocol !== 'https:') throw new Error('接口地址必须使用 HTTPS');
-  return url;
+  try {
+    url = new URL(rawUrl);
+  } catch (_) {
+    throw new Error('接口地址无效，请填写完整的 HTTP 或 HTTPS URL');
+  }
+  if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+  throw new Error('接口地址仅支持 HTTP 或 HTTPS');
 }
 
 // 深度合并覆盖对象；覆盖值为 null 表示删除该键

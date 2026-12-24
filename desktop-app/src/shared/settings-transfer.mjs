@@ -1,4 +1,5 @@
 // 设置备份归一化（exampilot-settings-backup v1，与扩展共享同一备份格式）：导入时严格校验并钳制全部字段。
+import { validateApiUrl } from './request-overrides.mjs';
 import { DEFAULT_SILENT_PROMPT } from '../defaults.mjs';
 
 var VALID_API_MODES = { 'chat-completions': true, 'responses-api': true, anthropic: true, 'custom-template': true };
@@ -14,9 +15,8 @@ function configFromBackup(config, index, usedIds) {
   while (usedIds[id]) id += '_copy';
   usedIds[id] = true;
   var url = requireString(config.url, 'Configuration URL', false);
-  var parsedUrl;
-  try { parsedUrl = new URL(url); } catch (_) { throw new Error('Configuration ' + (index + 1) + ' has an invalid URL'); }
-  if (parsedUrl.protocol !== 'https:') throw new Error('Configuration ' + (index + 1) + ' must use HTTPS');
+  try { validateApiUrl(url); }
+  catch (error) { throw new Error('第 ' + (index + 1) + ' 个配置的' + error.message); }
   var result = { id: id, name: requireString(config.name, 'Configuration name', false), url: url, apiMode: config.apiMode || 'chat-completions', selected: config.selected === true };
   if (!VALID_API_MODES[result.apiMode]) throw new Error('Configuration ' + (index + 1) + ' has an unsupported API mode');
   CONFIG_STRING_FIELDS.forEach(function (field) { result[field] = config[field] === undefined ? '' : requireString(config[field], field, true); });

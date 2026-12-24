@@ -1,7 +1,15 @@
 // 测试：设置备份（exampilot-settings-backup v1）的归一化
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeSettingsBackup } from '../src/shared/settings-transfer.mjs';
+import { createSettingsBackup, normalizeSettingsBackup } from '../src/shared/settings-transfer.mjs';
+
+test('round-trips public HTTP URLs and rejects unsupported protocols', function () {
+  var url = 'http://api.example.com/v1/chat/completions';
+  var file = createSettingsBackup(backup({ configList: [{ name: 'Local', url: url }] }).settings);
+  assert.equal(normalizeSettingsBackup(file).configList[0].url, url);
+  file.settings.configList[0].url = 'file:///tmp/model';
+  assert.throws(function () { normalizeSettingsBackup(file); }, /HTTPS/);
+});
 
 function backup(overrides) {
   return { format: 'exampilot-settings-backup', version: 1, settings: Object.assign({ configList: [], customPrompt: '', silentPrompt: '', uiOpacity: 0.95, silentModeEnabled: true, silentDebugFrameEnabled: false }, overrides || {}) };

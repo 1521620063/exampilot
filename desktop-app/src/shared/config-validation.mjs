@@ -1,5 +1,5 @@
 // AI 配置表单字段校验：返回错误文案，空字符串表示通过。
-import { parseJsonObjectOverride, validateHttpsUrl } from './request-overrides.mjs';
+import { parseJsonObjectOverride, validateApiUrl } from './request-overrides.mjs';
 
 function text(value) {
   return String(value || '').trim();
@@ -23,7 +23,7 @@ export function validateConfigField(config, field) {
   if (field === 'url') {
     if (!text(config.url)) return '请填写接口地址';
     try {
-      validateHttpsUrl(config.url);
+      validateApiUrl(config.url);
       return '';
     } catch (error) {
       return error.message || '接口地址无效';

@@ -53,6 +53,7 @@ function normalizeItem(item) {
 export function normalizeSilentResult(answer) {
   var parsed = parseJson(answer);
   var items = Array.isArray(parsed.items) ? parsed.items : (Array.isArray(parsed.targets) ? parsed.targets : [parsed]);
+  if (!items.length) throw new Error('静默模式返回内容缺少可用答案');
   var normalized = items.map(normalizeItem);
   var clipboardText = normalized.filter(function (item) { return item.clipboardOnly; }).map(function (item) { return (item.questionNumber ? item.questionNumber + ': ' : '') + item.answer; }).join('\n');
   return { targets: normalized.filter(function (item) { return item.target; }), clipboardText: clipboardText };

@@ -36,3 +36,9 @@ test('keeps point-only targets inside the screenshot at the bottom-right edge', 
   }));
   assert.deepEqual(result.targets[0].target, { x: 0.98, y: 0.98, width: 0.02, height: 0.02 });
 });
+
+test('rejects empty silent results instead of claiming a clipboard write', function () {
+  for (var content of ['{"items":[]}', '{"targets":[]}']) {
+    assert.throws(function () { normalizeSilentResult(content); }, /答案|items/);
+  }
+});

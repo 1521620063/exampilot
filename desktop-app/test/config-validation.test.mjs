@@ -16,10 +16,19 @@ test('accepts a complete built-in AI configuration', function () {
   assert.deepEqual(validateConfig(validConfig), {});
 });
 
-test('requires a name, HTTPS URL, and model for built-in modes', function () {
-  var errors = validateConfig(Object.assign({}, validConfig, { name: '', url: 'http://api.example.com', model: '' }));
+test('accepts HTTP on public and private hosts and rejects unsupported protocols', function () {
+  for (var host of ['api.example.com', '203.0.113.12', '[2001:db8::1]', 'localhost', '127.0.0.1', '[::1]', '192.168.1.2']) {
+    assert.equal(validateConfigField({ url: 'http://' + host + ':8080/api' }, 'url'), '', host);
+  }
+  for (var invalid of ['ftp://localhost', 'file:///etc/model', 'http://']) {
+    assert.match(validateConfigField({ url: invalid }, 'url'), /HTTPS/, invalid);
+  }
+});
+
+test('requires a name, HTTP or HTTPS URL, and model for built-in modes', function () {
+  var errors = validateConfig(Object.assign({}, validConfig, { name: '', url: 'ftp://api.example.com', model: '' }));
   assert.equal(errors.name, '请填写配置名称');
-  assert.equal(errors.url, '接口地址必须使用 HTTPS');
+  assert.match(errors.url, /HTTPS/);
   assert.equal(errors.model, '请填写模型名称');
 });
 

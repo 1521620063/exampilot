@@ -20,6 +20,7 @@ import { render, h } from 'preact';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import htm from 'htm';
 import '../background/template-engine.js';
+import '../background/request-overrides.js';
 import {
   DEFAULT_UI_OPACITY,
   applyUiOpacity
@@ -1488,9 +1489,9 @@ export function mountPanel(host) {
         'Content-Type': 'application/json'
       };
       if (formMode === 'anthropic') {
-        previewHeaders['x-api-key'] = formKey ? formKey : '(未设置)';
-      } else {
-        previewHeaders['Authorization'] = formKey ? 'Bearer ' + formKey : '(未设置)';
+        if (formKey) previewHeaders['x-api-key'] = formKey;
+      } else if (formKey) {
+        previewHeaders.Authorization = 'Bearer ' + formKey;
       }
       return maskPreviewHeaders(mergeJsonOverride(previewHeaders, parseJsonObjectOverride(formHeadersJson, 'Headers JSON')));
     }
@@ -1521,13 +1522,14 @@ export function mountPanel(host) {
         setFormError('请填写配置名称和接口地址');
         return;
       }
-      if (formMode !== 'custom-template' && (!formModel || !formKey)) {
-        setFormError('请填写模型名称和 API Key');
-        return;
-      }
       setConfigSaving(true);
 
       try {
+        var endpoint = globalThis.validateApiUrl(formUrl);
+        if (formMode !== 'custom-template') {
+          if (!formModel) throw new Error('请填写模型名称');
+          if (!formKey && endpoint.protocol !== 'http:') throw new Error('请填写 API Key');
+        }
         if (formMode === 'custom-template') {
           var previewContext = buildTemplatePreviewContext();
           renderJsonObjectTemplate(formTemplateHeadersJson || getDefaultTemplateHeadersJson(), previewContext, 'Headers 模板');
@@ -2578,6 +2580,7 @@ export function mountPanel(host) {
                   <input value=${formName} onInput=${function (e) { setFormName(e.target.value); }} placeholder="例如: 我的 OpenAI" />
                   <label>接口地址 (URL)</label>
                   <input value=${formUrl} onInput=${function (e) { setFormUrl(e.target.value); }} placeholder=${getApiUrlPlaceholder(formMode)} />
+                  ${/^\s*http:/i.test(formUrl) && html`<div class="exmp-transfer-note">HTTP 会明文传输截图和密钥，请仅在可信网络使用。无需鉴权时可留空 API Key。</div>`}
                   <label>接口模式</label>
                   <select value=${formMode} onChange=${function (e) {
                     var newMode = e.target.value;

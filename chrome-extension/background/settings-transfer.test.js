@@ -1,7 +1,17 @@
 // settings-transfer.js 的单元测试：验证旧版备份的仿光标默认值补全与钳制逻辑。
 var test = require('node:test');
 var assert = require('node:assert/strict');
+require('./request-overrides.js');
 var transfer = require('./settings-transfer.js');
+
+test('公网 HTTP 接口可往返导入导出，其他协议不可导入', function () {
+  var url = 'http://api.example.com/v1/chat/completions';
+  var backup = createLegacyBackup({ configList: [{ name: 'Local', url: url }] });
+  var exported = transfer.createSettingsBackup(backup.settings);
+  assert.equal(transfer.normalizeSettingsBackup(exported).configList[0].url, url);
+  backup.settings.configList[0].url = 'ftp://api.example.com';
+  assert.throws(function () { transfer.normalizeSettingsBackup(backup); }, /HTTPS/);
+});
 
 function createLegacyBackup(overrides) {
   return {

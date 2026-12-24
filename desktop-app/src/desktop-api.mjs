@@ -66,7 +66,7 @@ export async function exportSettings(settings) {
 
 export function captureCurrentMonitor() { return invoke('capture_current_monitor'); }
 export function captureRegion(rect) { return invoke('capture_region', { rect: rect }); }
-export function postJson(request) { return invoke('post_json', { request: request }); }
+export function postJson(request, requestId) { return invoke('post_json', { request: request, requestId: requestId }); }
 export function cancelRequest() { return invoke('cancel_request'); }
 export function copyText(text) { return invoke('copy_text', { text: text }); }
 export function mouseLocation() { return invoke('mouse_location'); }

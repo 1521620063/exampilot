@@ -5,7 +5,7 @@
  */
 importScripts('template-engine.js', 'request-overrides.js', 'settings-transfer.js', 'query-ai.js');
 
-var currentAbortController = null;
+var tabCaptures = new Map();
 // 构建期注入的权限变体标识：普通版按需注入脚本并申请可选权限，Full Access 版由 manifest 预授权
 var IS_FULL_ACCESS = __EXAMPILOT_FULL_ACCESS__;
 var DEFAULT_FAKE_CURSOR_SIZE = 14;
@@ -244,7 +244,7 @@ function autoSelectFallback(list) {
 
 /** 将 API 地址转换为可选 host permission 模式：协议://主机/* */
 function apiUrlToPermissionPattern(rawUrl) {
-  var url = validateHttpsUrl(rawUrl);
+  var url = validateApiUrl(rawUrl);
   return url.protocol + '//' + url.hostname + '/*';
 }
 
@@ -273,8 +273,7 @@ async function assertApiHostPermission(rawUrl) {
 }
 
 /** 获取当前选中的 AI 配置（供 query-ai.js 调用） */
-async function getActiveConfig() {
-  const { configList } = await chrome.storage.local.get('configList');
+function getActiveConfig(configList) {
   if (configList && configList.length > 0) {
     var selected = configList.find(function (c) { return c.selected; });
     if (selected) {
@@ -662,50 +661,69 @@ async function cropImage(dataUrl, rect) {
   });
 }
 
-/**
- * 截图 → AI 识别的完整流程
- * @param {number} windowId - 浏览器窗口 ID，用于 captureVisibleTab
- * @param {number} tabId - 标签页 ID，用于向 content script 发送状态
- * @param {{x:number,y:number,width:number,height:number,dpr:number}} [rect] - 可选裁剪区域
- * @returns {Promise<string>} AI 返回的答案文本
- */
-async function captureAndAnalyze(windowId, tabId, rect, viewport) {
-  // 取消上一次进行中的请求（模型接口卡住时，用户重新点击可触发取消）
-  if (currentAbortController) {
-    currentAbortController.abort();
+// captureVisibleTab 按窗口截取当前页。切页再切回时，也要丢弃期间取得的图片。
+async function captureTabImage(windowId, tabId, signal) {
+  var changed = false;
+  function onActivated(info) {
+    if (info.windowId === windowId && info.tabId !== tabId) changed = true;
   }
-  currentAbortController = new AbortController();
-  var signal = currentAbortController.signal;
-
+  async function checkActive() {
+    var tabs = await chrome.tabs.query({ windowId: windowId, active: true });
+    signal.throwIfAborted();
+    if (changed || !tabs.length || tabs[0].id !== tabId) {
+      throw new Error('截图期间切换了标签页，请重新截图');
+    }
+  }
+  chrome.tabs.onActivated.addListener(onActivated);
   try {
-    // 1. 截图：必须先 await sendStatus，等 content script 隐藏面板后再截图
-    await sendStatus(tabId, '截图中...', true);
-    var dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 90 });
+    await checkActive();
+    var image = await chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 90 });
+    await checkActive();
+    return image;
+  } finally {
+    chrome.tabs.onActivated.removeListener(onActivated);
+  }
+}
 
-    // 1.5 如果指定了裁剪区域，裁剪图片
+function cancelTabCapture(tabId) {
+  var controller = tabCaptures.get(tabId);
+  if (controller) {
+    controller.abort();
+    tabCaptures.delete(tabId);
+  }
+}
+
+chrome.tabs.onRemoved.addListener(cancelTabCapture);
+
+async function captureAndAnalyze(windowId, tabId, rect, viewport) {
+  cancelTabCapture(tabId);
+  var controller = new AbortController();
+  tabCaptures.set(tabId, controller);
+  var signal = controller.signal;
+  try {
+    var settings = await chrome.storage.local.get(['configList', 'customPrompt', 'silentPrompt', 'silentModeEnabled']);
+    var config = getActiveConfig(settings.configList);
+    signal.throwIfAborted();
+    await sendStatus(tabId, '截图中...', true);
+    var dataUrl = await captureTabImage(windowId, tabId, signal);
     if (rect) {
       sendStatus(tabId, '裁剪中...', true);
       dataUrl = await cropImage(dataUrl, rect);
     }
-
-    // 2. 调用视觉大模型进行识别
+    signal.throwIfAborted();
     sendStatus(tabId, 'AI识别中...', true);
-    const settings = await chrome.storage.local.get(['customPrompt', 'silentPrompt', 'silentModeEnabled']);
-    const silentModeEnabled = settings.silentModeEnabled === true;
-    const prompt = silentModeEnabled ? buildSilentPrompt(settings.silentPrompt, rect, viewport) : settings.customPrompt;
-    const answer = await queryAI(dataUrl, prompt, signal);
-
+    var silent = settings.silentModeEnabled === true;
+    var prompt = silent ? buildSilentPrompt(settings.silentPrompt, rect, viewport) : settings.customPrompt;
+    var answer = await queryAI(config, dataUrl, prompt, signal);
+    signal.throwIfAborted();
+    var result = silent ? normalizeSilentResult(answer, rect, viewport) : answer;
     sendStatus(tabId, '识别完成');
-    return silentModeEnabled ? normalizeSilentResult(answer, rect, viewport) : answer;
+    return result;
   } catch (error) {
-    if (error.name === 'AbortError') {
-      throw new Error('已取消');
-    }
+    if (signal.aborted || error.name === 'AbortError') throw new Error('已取消');
     throw error;
   } finally {
-    if (currentAbortController && currentAbortController.signal === signal) {
-      currentAbortController = null;
-    }
+    if (tabCaptures.get(tabId) === controller) tabCaptures.delete(tabId);
   }
 }
 
@@ -739,11 +757,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'cancelCapture') {
-    if (currentAbortController) {
-      currentAbortController.abort();
-      currentAbortController = null;
-    }
-    if (sender.tab && sender.tab.id) {
+    if (sender.tab && sender.tab.id != null) {
+      cancelTabCapture(sender.tab.id);
       sendStatus(sender.tab.id, '已取消');
     }
     sendResponse({ success: true });
@@ -812,6 +827,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'addConfig') {
     return asyncHandler(async function (req) {
+      validateApiUrl(req.config.url);
       const { configList = [] } = await chrome.storage.local.get('configList');
       configList.forEach(function (c) { c.selected = false; });
       configList.push({
@@ -955,6 +971,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   if (request.action === 'editConfig') {
     return asyncHandler(async function (req) {
+      validateApiUrl(req.config.url);
       const { configList = [] } = await chrome.storage.local.get('configList');
       var target = configList.find(function (c) { return c.id === req.configId; });
       if (!target) {

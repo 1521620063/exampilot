@@ -75,17 +75,17 @@ function nextConfig(settings) {
 
 function AnswerApp() {
   var settingsState = useState(createDefaultSettings()), settings = settingsState[0], setSettings = settingsState[1];
-  var statusState = useState('准备就绪'), status = statusState[0], setStatus = statusState[1];
+  var statusState = useState(''), status = statusState[0], setStatus = statusState[1];
   var answerState = useState(''), answer = answerState[0], setAnswer = answerState[1];
   var busyState = useState(false), busy = busyState[0], setBusy = busyState[1];
   var settingsRef = useRef(settings);
   var settingsVersionRef = useRef(0);
-  var busyRef = useRef(busy);
   var answerContentRef = useRef(null);
   var answerWindowVisibleRef = useRef(false);
   var answerScrollKeysUpdateRef = useRef(Promise.resolve());
   // 操作序号：每次新截图/清除自增，用于丢弃过期的异步结果
   var operationRef = useRef(0);
+  var regionRef = useRef(null);
 
   function applySettings(next) {
     settingsVersionRef.current += 1;
@@ -94,11 +94,6 @@ function AnswerApp() {
     applySilentSettings(next.silentModeEnabled === true, next.silentDebugFrameEnabled === true, next.silentCursorOffset).catch(function (error) {
       setStatus('窗口状态更新失败：' + (error.message || String(error)));
     });
-  }
-
-  function updateBusy(next) {
-    busyRef.current = next;
-    setBusy(next);
   }
 
   // 将注册/注销请求串行化，避免答案快速更新时异步调用乱序。
@@ -122,26 +117,29 @@ function AnswerApp() {
     getShortcutErrors().then(function (errors) {
       if (errors && errors.length) setStatus('快捷键被占用：' + errors.map(function (item) { return item.split(' ')[0]; }).join('、'));
     }).catch(function () {});
-    checkForUpdate().then(function (update) {
-      if (update) emit('app-update-available', updateDetails(update)).catch(function () {});
-    }).catch(function () {});
     var unlisten = [];
     Promise.all([
       listen('shortcut-capture-full', function () { startFullCapture(); }),
       listen('shortcut-switch-config', function () { switchConfig(); }),
       listen('shortcut-clear', function () { clearResults(); }),
-      listen('region-selected', function (event) { processCapture(event.payload.rect); }),
-      listen('region-selection-failed', function (event) {
-        operationRef.current += 1;
-        updateBusy(false);
-        setStatus('区域截图失败：' + (event.payload || '未知错误'));
-        (settingsRef.current.silentModeEnabled ? hideAnswerWindow() : showAnswerWindow()).catch(function () {});
+      listen('region-started', function (event) {
+        regionRef.current = { generation: event.payload, task: beginCapture() };
       }),
-      listen('region-cancelled', function () {
-        operationRef.current += 1;
-        updateBusy(false);
-        setStatus('已取消');
-        (settingsRef.current.silentModeEnabled ? hideAnswerWindow() : showAnswerWindow()).catch(function () {});
+      listen('region-selected', function (event) {
+        var region = regionRef.current;
+        if (event.payload.generation != null && (!region || region.generation !== event.payload.generation)) return;
+        regionRef.current = null;
+        runCapture(event.payload.rect, region ? region.task : beginCapture());
+      }),
+      listen('region-selection-failed', function (event) {
+        var failure = event.payload || {};
+        if (failure.generation != null && failure.generation !== regionRef.current?.generation) return;
+        var task = regionRef.current?.task;
+        regionRef.current = null;
+        finishWithError(new Error('区域截图失败：' + (failure.message || event.payload || '未知错误')), ++operationRef.current, task?.settings);
+      }),
+      listen('region-cancelled', function (event) {
+        if (event.payload == null || event.payload === regionRef.current?.generation) clearResults();
       }),
       listen('silent-triggered', function () { setStatus('静默模式已触发'); }),
       listen('silent-trigger-failed', function (event) { setStatus('静默模式触发失败：' + event.payload); }),
@@ -196,11 +194,11 @@ function AnswerApp() {
   }
 
   async function clearResults() {
-    operationRef.current += 1;
-    await cancelRequest().catch(function () {});
-    await finishRegionSelection().catch(function () {});
-    await clearOverlayTargets().catch(function () {});
-    setAnswer(''); updateBusy(false); setStatus('已清除');
+    var operation = ++operationRef.current;
+    regionRef.current = null;
+    setAnswer(''); setBusy(false); setStatus('');
+    await Promise.allSettled([cancelRequest(), finishRegionSelection(), clearOverlayTargets()]);
+    if (operation !== operationRef.current) return;
     (settingsRef.current.silentModeEnabled ? hideAnswerWindow() : showAnswerWindow()).catch(function () {});
   }
 
@@ -212,48 +210,67 @@ function AnswerApp() {
     } catch (error) { setStatus(error.message || String(error)); }
   }
 
-  async function startFullCapture() {
-    if (busyRef.current) await cancelRequest().catch(function () {});
-    var operation = operationRef.current + 1;
-    operationRef.current = operation;
-    await clearOverlayTargets().catch(function () {});
-    setAnswer(''); setStatus('截图中...'); updateBusy(true);
-    try {
-      await hideCaptureUi();
-      // 等待窗口真正隐藏后再截屏，避免截到自身界面
-      await new Promise(function (resolve) { window.setTimeout(resolve, 100); });
-      var capture = await captureCurrentMonitor();
-      await processCaptureData(capture, operation);
-    } catch (error) { finishWithError(error, operation); }
+  // 按下快捷键时固定配置，在任何异步操作之前使旧任务失效。
+  function beginCapture() {
+    var operation = ++operationRef.current;
+    var settings = settingsRef.current;
+    setAnswer(''); setStatus('截图中...'); setBusy(true);
+    // 选区可能等到松键才消费结果，先处理原生命令失败，避免未处理的拒绝。
+    var ready = cancelRequest().then(function (id) {
+      return { id: id };
+    }, function (error) {
+      return { error: error };
+    });
+    return { operation: operation, settings: settings, ready: ready };
   }
 
-  async function processCapture(rect) {
-    if (busyRef.current) await cancelRequest().catch(function () {});
-    var operation = operationRef.current + 1;
-    operationRef.current = operation;
-    await clearOverlayTargets().catch(function () {});
-    setAnswer(''); setStatus('截图中...'); updateBusy(true);
+  function startFullCapture() {
+    regionRef.current = null;
+    return runCapture(null, beginCapture());
+  }
+
+  async function runCapture(rect, task) {
+    var operation = task.operation;
     try {
-      var capture = await captureRegion(rect);
-      await finishRegionSelection();
-      await processCaptureData(capture, operation);
+      var ticket = await task.ready;
+      if (operation !== operationRef.current) return;
+      if (ticket.error) throw ticket.error;
+      await clearOverlayTargets();
+      if (operation !== operationRef.current) return;
+      var capture;
+      if (rect) {
+        capture = await captureRegion(rect);
+        if (operation !== operationRef.current) return;
+        await finishRegionSelection();
+      } else {
+        await hideCaptureUi();
+        await new Promise(function (resolve) { window.setTimeout(resolve, 100); });
+        if (operation !== operationRef.current) return;
+        capture = await captureCurrentMonitor();
+      }
+      if (operation !== operationRef.current) return;
+      await processCaptureData(capture, operation, task.settings, ticket.id);
     } catch (error) {
-      await finishRegionSelection().catch(function () {});
-      finishWithError(error, operation);
+      if (operation !== operationRef.current) return;
+      if (rect) await finishRegionSelection().catch(function () {});
+      finishWithError(error, operation, task.settings);
     }
   }
 
-  async function processCaptureData(capture, operation) {
-    var requestSettings = settingsRef.current;
+  async function processCaptureData(capture, operation, requestSettings, requestId) {
     var config = activeConfig(requestSettings);
     if (!config) throw new Error('请先在设置窗口添加并选择 AI 配置');
+    if (!settingsRef.current.silentModeEnabled) {
+      await showAnswerWindow();
+      if (operation !== operationRef.current) return;
+    }
     setStatus('AI 识别中...');
     var captureWidth = capture.captureRect ? capture.captureRect.width : capture.monitor.width;
     var captureHeight = capture.captureRect ? capture.captureRect.height : capture.monitor.height;
     var requestWasSilent = requestSettings.silentModeEnabled === true;
     var prompt = requestWasSilent ? buildSilentPrompt(requestSettings.silentPrompt || DEFAULT_SILENT_PROMPT, captureWidth, captureHeight) : requestSettings.customPrompt || DEFAULT_PROMPT;
     var request = buildRequest(config, capture.dataUrl, prompt);
-    var response = await postJson(request);
+    var response = await postJson(request, requestId);
     if (operation !== operationRef.current) return;
     var content = extractAnswer(config, response);
     var responseRecord = {
@@ -265,11 +282,8 @@ function AnswerApp() {
       targetCount: null,
       parseError: ''
     };
-    await publishModelRecord(responseRecord);
-    // 静默模式：把 AI 返回的 JSON 解析为坐标目标并放置命中框；非静默则直接展示答案文本
-    var currentSettings = settingsRef.current;
-    if (requestWasSilent && currentSettings.silentModeEnabled) {
-      var result;
+    var result;
+    if (requestWasSilent && settingsRef.current.silentModeEnabled) {
       try {
         result = normalizeSilentResult(content);
         responseRecord.targetCount = result.targets.length;
@@ -279,30 +293,35 @@ function AnswerApp() {
         error.exampilotResponseRecorded = true;
         throw error;
       }
-      await publishModelRecord(responseRecord);
+    }
+    await publishModelRecord(responseRecord);
+    if (operation !== operationRef.current) return;
+    if (result && settingsRef.current.silentModeEnabled) {
       if (result.clipboardText) await copyText(result.clipboardText);
-      if (result.targets.length) await setOverlayTargets(mapTargetsToMonitor(result.targets, capture), capture.monitor, currentSettings.silentDebugFrameEnabled === true);
+      if (operation !== operationRef.current) return;
+      if (result.targets.length && settingsRef.current.silentModeEnabled) {
+        await setOverlayTargets(mapTargetsToMonitor(result.targets, capture), capture.monitor, settingsRef.current.silentDebugFrameEnabled === true);
+        if (operation !== operationRef.current) return;
+      }
       setAnswer('');
       setStatus(result.targets.length ? '静默模式已就绪' : '答案已复制到剪贴板');
     } else {
-      await clearOverlayTargets();
       setAnswer(content); setStatus('识别完成');
     }
-    updateBusy(false);
-    if (!currentSettings.silentModeEnabled) await applySilentSettings(false, false, currentSettings.silentCursorOffset);
+    setBusy(false);
   }
 
-  function finishWithError(error, operation) {
+  function finishWithError(error, operation, requestSettings) {
     if (operation !== operationRef.current) return;
-    updateBusy(false); setAnswer(''); setStatus('错误：' + (error.message || String(error)));
+    setBusy(false); setAnswer(''); setStatus('错误：' + (error.message || String(error)));
     if (!error.exampilotResponseRecorded) {
-      var config = activeConfig(settingsRef.current);
+      var config = activeConfig(requestSettings || settingsRef.current);
       publishModelRecord({
         content: '',
         receivedAt: new Date().toISOString(),
         configName: config ? config.name || '未命名配置' : '未选择配置',
         apiMode: config ? config.apiMode || 'chat-completions' : '',
-        silent: settingsRef.current.silentModeEnabled === true,
+        silent: (requestSettings || settingsRef.current).silentModeEnabled === true,
         targetCount: null,
         parseError: '',
         requestError: error.message || String(error)
@@ -313,6 +332,7 @@ function AnswerApp() {
 
   return html`
     <main class="answer-hud" style=${{ opacity: uiOpacity(settings.uiOpacity) }}>
+      ${!answer && status && !settings.silentModeEnabled ? html`<div role="status" class=${busy ? 'answer-live' : 'answer-idle'}>${status}</div>` : null}
       ${answer ? html`<article class="answer-content" ref=${answerContentRef} dangerouslySetInnerHTML=${{ __html: sanitizeAnswer(answer) }}></article>` : null}
     </main>
   `;
@@ -394,7 +414,7 @@ function ConfigEditor(props) {
   }
   return html`<div class="config-form">
     <label class=${fieldClass('name')}>名称<input value=${config.name || ''} placeholder="例如：阿里云百炼" required aria-invalid=${Boolean(errorFor('name'))} onInput=${function (e) { input('name', e); }} onBlur=${function () { touch('name'); }} />${errorFor('name') ? html`<span class="field-error">${errorFor('name')}</span>` : null}</label>
-    <label class=${fieldClass('url')}>接口地址<input type="url" value=${config.url || ''} placeholder="https://api.example.com/v1/chat/completions" required aria-invalid=${Boolean(errorFor('url'))} onInput=${function (e) { input('url', e); }} onBlur=${function () { touch('url'); }} />${errorFor('url') ? html`<span class="field-error">${errorFor('url')}</span>` : null}</label>
+    <label class=${fieldClass('url')}>接口地址<input type="url" value=${config.url || ''} placeholder="https://api.example.com/v1/chat/completions" required aria-invalid=${Boolean(errorFor('url'))} onInput=${function (e) { input('url', e); }} onBlur=${function () { touch('url'); }} />${errorFor('url') ? html`<span class="field-error">${errorFor('url')}</span>` : /^\s*http:/i.test(config.url) ? html`<small>HTTP 会明文传输截图和密钥，请仅在可信网络使用。无需鉴权时可留空 API Key。</small>` : null}</label>
     <label class=${fieldClass('model')}>模型<input value=${config.model || ''} placeholder="例如：qwen3.7-plus" required=${config.apiMode !== 'custom-template'} aria-invalid=${Boolean(errorFor('model'))} onInput=${function (e) { input('model', e); }} onBlur=${function () { touch('model'); }} />${errorFor('model') ? html`<span class="field-error">${errorFor('model')}</span>` : null}</label>
     <label class="form-field">API Key<input type="password" value=${config.apiKey || ''} placeholder="请输入服务商 API Key" autocomplete="off" onInput=${function (e) { update('apiKey', e.currentTarget.value); }} /></label>
     <label>接口模式<select value=${config.apiMode || 'chat-completions'} onChange=${function (e) { update('apiMode', e.currentTarget.value); }}><option value="chat-completions">Chat Completions</option><option value="responses-api">Responses API</option><option value="anthropic">Anthropic Messages</option><option value="custom-template">自定义模板</option></select></label>
@@ -429,20 +449,16 @@ function SettingsApp() {
     loadLastModelResponse().then(setLastResponse).catch(function () {});
     currentVersion().then(setVersion).catch(function () { setVersion('未知'); });
     checkForUpdate().then(function (available) {
-      if (available) { updateRef.current = available; setUpdate(updateDetails(available)); }
+      if (available) {
+        updateRef.current = available;
+        setUpdate(updateDetails(available));
+        setMessage('发现新版本 ' + available.version + '，请在下方确认更新。');
+      }
     }).catch(function () {});
     listen('settings-updated', function (event) { updateLocalSettings(event.payload); }).then(function (fn) { unlisten = fn; }).catch(function () {});
-    var unlistenUpdate = null;
-    listen('app-update-available', function (event) {
-      setUpdate(event.payload);
-      setMessage('发现新版本 ' + event.payload.version + '，请在下方确认更新。');
-      checkForUpdate().then(function (available) {
-        if (available) { updateRef.current = available; setUpdate(updateDetails(available)); }
-      }).catch(function () {});
-    }).then(function (fn) { unlistenUpdate = fn; }).catch(function () {});
     var unlistenResponse = null;
     listen('model-response-updated', function (event) { setLastResponse(event.payload); }).then(function (fn) { unlistenResponse = fn; }).catch(function () {});
-    return function () { if (unlisten) unlisten(); if (unlistenResponse) unlistenResponse(); if (unlistenUpdate) unlistenUpdate(); };
+    return function () { if (unlisten) unlisten(); if (unlistenResponse) unlistenResponse(); };
   }, []);
   var config = activeConfig(settings);
   async function persist(next) {

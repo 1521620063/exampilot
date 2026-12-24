@@ -60,14 +60,10 @@
   }
 
   function validateConfigUrl(value, index) {
-    var url;
     try {
-      url = new URL(value);
-    } catch (_) {
-      throw new Error('第 ' + (index + 1) + ' 个配置的接口地址无效');
-    }
-    if (url.protocol !== 'https:') {
-      throw new Error('第 ' + (index + 1) + ' 个配置的接口地址必须使用 HTTPS');
+      root.validateApiUrl(value);
+    } catch (error) {
+      throw new Error('第 ' + (index + 1) + ' 个配置的' + error.message);
     }
     return value;
   }

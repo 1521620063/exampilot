@@ -27,7 +27,7 @@ function normalizeHeaders(headers) {
 // 按接口模式构造请求：自定义模板走模板引擎，其余内置模式支持用户 Headers/Body 覆盖
 export function buildRequest(config, imageUrl, prompt) {
   if (!config || !config.url) throw new Error('请先在设置窗口添加并选择 AI 配置');
-  globalThis.validateHttpsUrl(config.url);
+  globalThis.validateApiUrl(config.url);
   var mode = config.apiMode || 'chat-completions';
   var headers;
   var body;
@@ -36,7 +36,8 @@ export function buildRequest(config, imageUrl, prompt) {
     headers = normalizeHeaders(globalThis.renderJsonObjectTemplate(config.templateHeadersJson || globalThis.getDefaultTemplateHeadersJson(), context, 'Headers 模板'));
     body = globalThis.renderJsonTemplate(config.templateBodyJson || globalThis.getDefaultTemplateBodyJson(), context, 'Body 模板');
   } else if (mode === 'anthropic') {
-    headers = { 'Content-Type': 'application/json', 'x-api-key': config.apiKey, 'anthropic-version': '2023-06-01' };
+    headers = { 'Content-Type': 'application/json', 'anthropic-version': '2023-06-01' };
+    if (config.apiKey) headers['x-api-key'] = config.apiKey;
     body = { model: config.model, max_tokens: 1024, messages: [{ role: 'user', content: [
       { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: imageContext(imageUrl).imageBase64 } },
       { type: 'text', text: prompt }
@@ -44,12 +45,14 @@ export function buildRequest(config, imageUrl, prompt) {
     var anthropicOverrides = globalThis.applyRequestOverrides(headers, body, config);
     headers = anthropicOverrides.headers; body = anthropicOverrides.body;
   } else if (mode === 'responses-api') {
-    headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey };
+    headers = { 'Content-Type': 'application/json' };
+    if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
     body = { model: config.model, input: [{ role: 'user', content: [{ type: 'input_image', image_url: imageUrl }, { type: 'input_text', text: prompt }] }] };
     var responsesOverrides = globalThis.applyRequestOverrides(headers, body, config);
     headers = responsesOverrides.headers; body = responsesOverrides.body;
   } else {
-    headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey };
+    headers = { 'Content-Type': 'application/json' };
+    if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
     body = { model: config.model, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: imageUrl } }, { type: 'text', text: prompt }] }] };
     var chatOverrides = globalThis.applyRequestOverrides(headers, body, config);
     headers = chatOverrides.headers; body = chatOverrides.body;

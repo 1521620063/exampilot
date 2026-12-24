@@ -13,13 +13,14 @@
  *   - anthropic: Anthropic Messages API (/v1/messages)
  *   - custom-template: 用户自定义 Headers/Body/响应模板
  *
+ * @param {object} config - 截图开始时选中的模型配置
  * @param {string} imageUrl - 图片 URL（HTTP 地址或 data:image/... base64 均可）
  * @param {string} prompt - 系统提示词（来自用户配置）
  * @returns {Promise<string>} 模型返回的格式化解题内容（含 HTML 标记）
  */
-async function queryAI(imageUrl, prompt, signal) {
-  const config = await getActiveConfig();
+async function queryAI(config, imageUrl, prompt, signal) {
   await assertApiHostPermission(config.url);
+  signal.throwIfAborted();
   const mode = config.apiMode || 'chat-completions';
 
   if (mode === 'responses-api') {
@@ -39,7 +40,9 @@ async function queryAI(imageUrl, prompt, signal) {
  */
 async function apiFetch(url, options) {
   try {
-    return await fetch(validateHttpsUrl(url).toString(), options);
+    var endpoint = validateApiUrl(url);
+    if (endpoint.protocol === 'http:') options.redirect = 'error';
+    return await fetch(endpoint.toString(), options);
   } catch (err) {
     if (err.name === 'TypeError') {
       throw new Error('网络请求失败，请检查接口地址是否正确以及是否存在跨域限制 (CORS)。详情: ' + (err.message || err));
@@ -168,10 +171,8 @@ async function callCustomTemplateAPI(config, imageUrl, prompt, signal) {
  * POST /v1/chat/completions
  */
 async function callChatCompletions(config, imageUrl, prompt, signal) {
-  var headers = {
-    'Content-Type': 'application/json',
-    'Authorization': 'Bearer ' + config.apiKey
-  };
+  var headers = { 'Content-Type': 'application/json' };
+  if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
 
   var body = {
     model: config.model,
@@ -209,10 +210,8 @@ async function callChatCompletions(config, imageUrl, prompt, signal) {
  * POST /v1/responses
  */
 async function callResponsesAPI(config, imageUrl, prompt, signal) {
-  var headers = {
-    'Content-Type': 'application/json',
-    'Authorization': 'Bearer ' + config.apiKey
-  };
+  var headers = { 'Content-Type': 'application/json' };
+  if (config.apiKey) headers.Authorization = 'Bearer ' + config.apiKey;
 
   var body = {
     model: config.model,
@@ -255,10 +254,10 @@ async function callAnthropicAPI(config, imageUrl, prompt, signal) {
 
   var headers = {
     'Content-Type': 'application/json',
-    'x-api-key': config.apiKey,
     // Anthropic Messages API 强制要求版本头，缺失会直接 400
     'anthropic-version': '2023-06-01'
   };
+  if (config.apiKey) headers['x-api-key'] = config.apiKey;
 
   var body = {
     model: config.model,

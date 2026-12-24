@@ -30,9 +30,15 @@
     statusEl.className = type || '';
   }
 
-  // 仅接受 https://域名/* 形式的匹配模式，防止任意模式被申请
+  // 只接受单个已校验的主机，跨域 iframe 授权仍限 HTTPS。
   function isValidOrigin(value) {
-    return /^https:\/\/[^/]+\/\*$/.test(value);
+    try {
+      var url = validateApiUrl(value);
+      if (purpose !== 'api' && url.protocol !== 'https:') return false;
+      return !url.hostname.includes('*') && value === url.protocol + '//' + url.hostname + '/*';
+    } catch (_) {
+      return false;
+    }
   }
 
   // iframe 嵌入模式下，把授权结果回传给父页面（面板中的授权弹窗）

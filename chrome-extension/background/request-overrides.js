@@ -1,7 +1,7 @@
 /**
  * request-overrides.js —— 自定义请求覆盖
  * 将用户配置的 Headers/Body JSON 覆盖项深合并进默认请求，
- * 并提供 HTTPS URL 校验（供各后台模块复用）。
+ * 并提供 API URL 校验（供各后台模块复用）。
  */
 (function (root) {
   /** 深合并覆盖项：null 表示删除该键，嵌套对象递归合并，其余值深拷贝替换 */
@@ -53,31 +53,25 @@
     };
   }
 
-  /**
-   * 解析并验证 HTTPS URL，返回 URL 对象供调用方按需使用。
-   * 合并 query-ai.js 的 validateApiUrl 和 background/index.js 的 apiUrlToPermissionPattern 中的重复逻辑。
-   */
-  function validateHttpsUrl(rawUrl) {
+  function validateApiUrl(rawUrl) {
     var url;
     try {
       url = new URL(rawUrl);
     } catch (_) {
-      throw new Error('接口地址无效，请填写完整的 HTTPS URL');
+      throw new Error('接口地址无效，请填写完整的 HTTP 或 HTTPS URL');
     }
-    if (url.protocol !== 'https:') {
-      throw new Error('接口地址必须使用 HTTPS，避免截图和 API Key 明文传输');
-    }
-    return url;
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+    throw new Error('接口地址仅支持 HTTP 或 HTTPS');
   }
 
-  root.validateHttpsUrl = validateHttpsUrl;
+  root.validateApiUrl = validateApiUrl;
   root.mergeJsonOverride = mergeJsonOverride;
   root.parseJsonObjectOverride = parseJsonObjectOverride;
   root.applyRequestOverrides = applyRequestOverrides;
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      validateHttpsUrl: validateHttpsUrl,
+      validateApiUrl: validateApiUrl,
       mergeJsonOverride: mergeJsonOverride,
       parseJsonObjectOverride: parseJsonObjectOverride,
       applyRequestOverrides: applyRequestOverrides

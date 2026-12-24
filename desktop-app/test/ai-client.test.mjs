@@ -5,6 +5,20 @@ import { buildRequest, extractAnswer } from '../src/ai-client.mjs';
 
 var base = { url: 'https://api.example.com/v1/chat/completions', model: 'vision', apiKey: 'key', apiMode: 'chat-completions', customHeadersJson: '', customBodyJson: '' };
 
+test('keeps the configured public HTTP endpoint and credentials', function () {
+  var url = 'http://api.example.com/v1/chat/completions';
+  var request = buildRequest(Object.assign({}, base, { url: url }), 'data:image/jpeg;base64,AAAA', 'solve');
+  assert.equal(request.url, url);
+  assert.equal(request.headers.Authorization, 'Bearer key');
+});
+
+test('local HTTP preserves the port and omits empty credentials', function () {
+  var url = 'http://127.0.0.1:11434/v1/chat/completions';
+  var request = buildRequest({ url: url, model: 'vision', apiKey: '' }, 'data:image/jpeg;base64,AAAA', 'solve');
+  assert.equal(request.url, url);
+  assert.equal(request.headers.Authorization, undefined);
+});
+
 test('builds OpenAI-compatible requests with overrides', function () {
   var request = buildRequest(Object.assign({}, base, { customBodyJson: '{"temperature":0}' }), 'data:image/jpeg;base64,AAAA', 'solve');
   assert.equal(request.headers.Authorization, 'Bearer key');

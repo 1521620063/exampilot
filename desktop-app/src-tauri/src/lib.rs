@@ -5,7 +5,7 @@
 //! - 全局快捷键注册与事件分发（含 Windows 小键盘原生兜底）
 //! - 原生截屏：整屏截取 / 区域选择，处理多显示器与高 DPI 坐标换算
 //! - 静默模式：命中区监控、真实光标微移（jitter）触发截图
-//! - Rust 侧 HTTPS 请求（post_json）与请求取消（CancellationToken）
+//! - Rust 侧模型请求（post_json）与请求取消（CancellationToken）
 use std::{
     collections::HashMap,
     fs,
@@ -17,10 +17,10 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(not(target_os = "macos"))]
-use enigo::{Enigo, Mouse, Settings};
 #[cfg(not(any(target_os = "macos", windows)))]
 use enigo::Coordinate;
+#[cfg(not(target_os = "macos"))]
+use enigo::{Enigo, Mouse, Settings};
 use image::{codecs::jpeg::JpegEncoder, DynamicImage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -106,11 +106,35 @@ struct MouseTarget {
     fired: bool,
 }
 
-/// HTTP 请求状态：自增请求 ID + 当前活跃请求的取消令牌（同时只保留一个）。
-struct RequestState {
-    next_id: AtomicU64,
-    active: Mutex<Option<(u64, CancellationToken)>>,
+// 任务开始或清除时先分配编号，避免迟到的 POST 取消更新的请求。
+#[derive(Default)]
+struct RequestSlot {
+    generation: u64,
+    active: Option<CancellationToken>,
 }
+
+impl RequestSlot {
+    fn advance(&mut self) -> u64 {
+        if let Some(previous) = self.active.take() {
+            previous.cancel();
+        }
+        self.generation += 1;
+        self.generation
+    }
+
+    fn start(&mut self, id: u64) -> Result<CancellationToken, String> {
+        if id != self.generation || self.active.is_some() {
+            return Err("已取消".to_string());
+        }
+        let token = CancellationToken::new();
+        self.active = Some(token.clone());
+        Ok(token)
+    }
+}
+
+#[derive(Default)]
+struct RequestState(Mutex<RequestSlot>);
+
 /// 静默模式命中区列表（物理像素），由悬停监控循环消费。
 struct SilentState(Mutex<Vec<MouseTarget>>);
 /// 静默模式总开关。
@@ -447,29 +471,32 @@ async fn capture_region(
     .map_err(error)?
 }
 
-/// 在 Rust 侧发起 POST 请求（规避前端 CORS 限制），仅允许 HTTPS。
-#[tauri::command]
-async fn post_json(request: JsonRequest, state: State<'_, RequestState>) -> Result<Value, String> {
-    let url = reqwest::Url::parse(&request.url)
-        .map_err(|_| "接口地址无效，请填写完整的 HTTPS URL".to_string())?;
-    if url.scheme() != "https" {
-        return Err("接口地址必须使用 HTTPS".to_string());
+fn parse_api_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| "接口地址无效，请填写完整的 HTTP 或 HTTPS URL".to_string())?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        _ => Err("接口地址仅支持 HTTP 或 HTTPS".to_string()),
     }
-    let (request_id, token) = {
-        let mut slot = state.active.lock().map_err(error)?;
-        // 在持锁期间分配 id，保证 id 顺序与槽位替换顺序一致（后发起的请求取消先发起的）。
-        let request_id = state.next_id.fetch_add(1, Ordering::Relaxed);
-        let token = CancellationToken::new();
-        // 新请求会取消上一个仍在进行的请求（同一时刻只保留一个活跃请求）。
-        if let Some((_, previous)) = slot.take() {
-            previous.cancel();
-        }
-        *slot = Some((request_id, token.clone()));
-        (request_id, token)
-    };
+}
+
+/// 在 Rust 侧发起 POST 请求（规避前端 CORS 限制）。
+#[tauri::command]
+async fn post_json(
+    request: JsonRequest,
+    request_id: u64,
+    state: State<'_, RequestState>,
+) -> Result<Value, String> {
+    let url = parse_api_url(&request.url)?;
     // 连接与整体超时兜底，防止服务器无响应导致请求永不结束；
     // 总超时取宽松值，避免中断慢速供应商的合法长响应。
-    let client = Client::builder()
+    // HTTP 请求不跟随重定向，HTTPS 请求禁止降级。
+    let client = if url.scheme() == "http" {
+        Client::builder().redirect(reqwest::redirect::Policy::none())
+    } else {
+        Client::builder().https_only(true)
+    };
+    let client = client
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .build()
@@ -479,15 +506,16 @@ async fn post_json(request: JsonRequest, state: State<'_, RequestState>) -> Resu
         builder = builder.header(key, value);
     }
     // 响应到达或收到取消信号，谁先完成用谁。
+    let token = state.0.lock().map_err(error)?.start(request_id)?;
     let response_result = tokio::select! {
       _ = token.cancelled() => Err("已取消".to_string()),
       result = builder.send() => result.map_err(error)
     };
     // 仅当活跃槽仍是本请求时才清空，避免误删后续新请求的令牌。
     let clear_active = || {
-        if let Ok(mut slot) = state.active.lock() {
-            if slot.as_ref().is_some_and(|(id, _)| *id == request_id) {
-                slot.take();
+        if let Ok(mut slot) = state.0.lock() {
+            if slot.generation == request_id {
+                slot.active = None;
             }
         }
     };
@@ -531,12 +559,8 @@ async fn post_json(request: JsonRequest, state: State<'_, RequestState>) -> Resu
 
 /// 取消当前进行中的 post_json 请求。
 #[tauri::command]
-fn cancel_request(state: State<'_, RequestState>) {
-    if let Ok(slot) = state.active.lock() {
-        if let Some((_, token)) = slot.as_ref() {
-            token.cancel();
-        }
-    }
+fn cancel_request(state: State<'_, RequestState>) -> Result<u64, String> {
+    Ok(state.0.lock().map_err(error)?.advance())
 }
 
 /// 将文本写入系统剪贴板。
@@ -595,10 +619,7 @@ fn perform_jitter(point: MousePoint, offset: i32) -> Result<(), String> {
     let nudged_x = jitter_x(original_x, &point, offset);
     let nudged_y = original_y.clamp(point.y, point.y + point.height - 1);
     if unsafe { SetCursorPos(nudged_x, nudged_y) } == 0 {
-        return Err(format!(
-            "无法移动鼠标：{}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("无法移动鼠标：{}", std::io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -920,6 +941,19 @@ fn show_debug_windows(
     for (index, target) in targets.iter().enumerate() {
         let rect = mouse_target(target, monitor);
         let label = format!("debug-target-{}", index);
+        if let Some(window) = app.get_webview_window(&label) {
+            window
+                .set_position(LogicalPosition::new(rect.x, rect.y))
+                .map_err(error)?;
+            window
+                .set_size(LogicalSize::new(
+                    rect.width.max(8) as u32,
+                    rect.height.max(8) as u32,
+                ))
+                .map_err(error)?;
+            window.show().map_err(error)?;
+            continue;
+        }
         let window = WebviewWindowBuilder::new(
             app,
             &label,
@@ -1102,6 +1136,7 @@ fn begin_keyboard_region_selection(app: &AppHandle) -> Result<(), String> {
     }
     hide_debug_windows(app)?;
 
+    app.state::<SilentState>().0.lock().map_err(error)?.clear();
     let state = app.state::<KeyboardRegionSelectionState>();
     let generation = state.generation.fetch_add(1, Ordering::Relaxed) + 1;
     *state.active.lock().map_err(error)? = Some(KeyboardRegionSelection {
@@ -1109,6 +1144,7 @@ fn begin_keyboard_region_selection(app: &AppHandle) -> Result<(), String> {
         started_at: Instant::now(),
         generation,
     });
+    app.emit("region-started", generation).map_err(error)?;
     Ok(())
 }
 
@@ -1125,7 +1161,10 @@ fn finish_keyboard_region_selection(app: &AppHandle) {
     let end = match pointer_location() {
         Ok(point) => point,
         Err(capture_error) => {
-            let _ = app.emit("region-selection-failed", capture_error);
+            let _ = app.emit(
+                "region-selection-failed",
+                serde_json::json!({ "generation": selection.generation, "message": capture_error }),
+            );
             return;
         }
     };
@@ -1169,14 +1208,20 @@ fn finish_keyboard_region_selection(app: &AppHandle) {
             Ok(Ok(Some((capture, rect)))) => {
                 if let Ok(mut slot) = app.state::<SelectionState>().0.lock() {
                     *slot = Some(capture);
-                    let _ = app.emit("region-selected", serde_json::json!({ "rect": rect }));
+                    let _ = app.emit(
+                        "region-selected",
+                        serde_json::json!({ "rect": rect, "generation": generation }),
+                    );
                 }
             }
             Ok(Ok(None)) => {
-                let _ = app.emit("region-cancelled", ());
+                let _ = app.emit("region-cancelled", generation);
             }
             Ok(Err(capture_error)) | Err(capture_error) => {
-                let _ = app.emit("region-selection-failed", capture_error);
+                let _ = app.emit(
+                    "region-selection-failed",
+                    serde_json::json!({ "generation": generation, "message": capture_error }),
+                );
             }
         }
     });
@@ -1493,7 +1538,7 @@ unsafe extern "system" fn native_shortcut_window_proc(
     wparam: windows_sys::Win32::Foundation::WPARAM,
     _lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_NUMPAD2};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_NUMPAD2;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, WM_DESTROY, WM_HOTKEY,
     };
@@ -1501,17 +1546,10 @@ unsafe extern "system" fn native_shortcut_window_proc(
     unsafe {
         if message == WM_HOTKEY {
             let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppHandle;
-            if matches!(wparam, 12 | 22) && !app.is_null() {
+            if wparam == 12 && !app.is_null() {
                 let app = (&*app).clone();
                 match begin_keyboard_region_selection(&app) {
-                    Ok(()) => finish_windows_region_selection_on_release(
-                        app,
-                        if wparam == 12 {
-                            VK_NUMPAD2 as i32
-                        } else {
-                            VK_DOWN as i32
-                        },
-                    ),
+                    Ok(()) => finish_windows_region_selection_on_release(app, VK_NUMPAD2 as i32),
                     Err(region_error) => {
                         let _ = app.emit("region-selection-failed", region_error);
                     }
@@ -1519,10 +1557,10 @@ unsafe extern "system" fn native_shortcut_window_proc(
                 return 0;
             }
             let event_name = match wparam {
-                1 | 11 | 21 => Some("shortcut-capture-full"),
-                3 | 13 | 23 => Some("shortcut-switch-config"),
-                4 | 14 | 24 => Some("shortcut-clear"),
-                5 | 15 | 25 => Some("shortcut-toggle-answer"),
+                11 => Some("shortcut-capture-full"),
+                13 => Some("shortcut-switch-config"),
+                14 => Some("shortcut-clear"),
+                15 => Some("shortcut-toggle-answer"),
                 _ => None,
             };
             if let (Some(event_name), app) = (event_name, app) {
@@ -1552,8 +1590,8 @@ fn register_windows_numpad_fallbacks(app: &AppHandle) -> Result<Vec<String>, Str
     use std::{ptr, sync::OnceLock};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_CLEAR, VK_DOWN, VK_END, VK_LEFT,
-        VK_NEXT, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5,
+        RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3,
+        VK_NUMPAD4, VK_NUMPAD5,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA,
@@ -1607,18 +1645,13 @@ fn register_windows_numpad_fallbacks(app: &AppHandle) -> Result<Vec<String>, Str
         ));
     }
 
-    // id 1x：小键盘数字键；id 2x：NumLock 关闭时数字区对应的导航键（等价兜底）。
-    let fallbacks: [(i32, u16, &str); 10] = [
+    // 仅注册小键盘数字，避免占用 Ctrl+Shift+方向键、End 和 PageDown。
+    let fallbacks: [(i32, u16, &str); 5] = [
         (11, VK_NUMPAD1, "CTRL+SHIFT+NUM1"),
         (12, VK_NUMPAD2, "CTRL+SHIFT+NUM2"),
         (13, VK_NUMPAD3, "CTRL+SHIFT+NUM3"),
         (14, VK_NUMPAD4, "CTRL+SHIFT+NUM4"),
         (15, VK_NUMPAD5, "CTRL+SHIFT+NUM5"),
-        (21, VK_END, "CTRL+SHIFT+NUM1"),
-        (22, VK_DOWN, "CTRL+SHIFT+NUM2"),
-        (23, VK_NEXT, "CTRL+SHIFT+NUM3"),
-        (24, VK_LEFT, "CTRL+SHIFT+NUM4"),
-        (25, VK_CLEAR, "CTRL+SHIFT+NUM5"),
     ];
     let mut errors = Vec::new();
     let mut registered_count = 0;
@@ -1756,10 +1789,7 @@ fn start_hover_monitor(app: AppHandle) {
 /// 应用入口：注册共享状态、插件、窗口事件、托盘、全局快捷键，并启动 Tauri 运行时。
 pub fn run() {
     let builder = tauri::Builder::default()
-        .manage(RequestState {
-            next_id: AtomicU64::new(1),
-            active: Mutex::new(None),
-        })
+        .manage(RequestState::default())
         .manage(SilentState(Mutex::new(Vec::new())))
         .manage(SilentModeState(Mutex::new(false)))
         .manage(SilentCursorOffset(Mutex::new(DEFAULT_SILENT_CURSOR_OFFSET)))
@@ -1941,6 +1971,36 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_request_cannot_cancel_current_capture() {
+        let mut slot = RequestSlot::default();
+        let first = slot.advance();
+        let second = slot.advance();
+        let current = slot.start(second).unwrap();
+        assert!(slot.start(first).is_err());
+        assert!(!current.is_cancelled());
+        slot.advance();
+        assert!(current.is_cancelled());
+        assert!(slot.start(second).is_err());
+    }
+
+    #[test]
+    fn api_url_accepts_http_and_https_on_any_host() {
+        for url in [
+            "http://api.example.com/v1/chat/completions",
+            "http://203.0.113.1:8080/api",
+            "http://[2001:db8::1]/api",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://192.168.1.2/api",
+            "https://api.example.com/v1/chat/completions",
+        ] {
+            assert_eq!(parse_api_url(url).unwrap().as_str(), url);
+        }
+        for url in ["ftp://localhost", "file:///tmp/model", "http://"] {
+            assert!(parse_api_url(url).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn percent_target_maps_to_physical_monitor_coordinates() {
